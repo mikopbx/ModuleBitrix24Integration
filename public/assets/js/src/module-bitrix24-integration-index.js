@@ -96,7 +96,12 @@ const ModuleBitrix24Integration = {
 		ModuleBitrix24Integration.checkStatusToggle();
 		window.addEventListener('ModuleStatusChanged', ModuleBitrix24Integration.checkStatusToggle);
 		ModuleBitrix24Integration.initializeForm();
-		$('.dropdown').dropdown();
+		// Необязательные поля: в Fomantic пункт с пустым value — это placeholder,
+		// выбрать его нельзя, поэтому без clearable выбранное значение
+		// не сбросить обратно в «не задано».
+		const optionalSelects = 'select[name="responsibleMissedCalls"], select[name="callbackQueue"]';
+		$('.dropdown').not(optionalSelects).dropdown();
+		$(optionalSelects).dropdown({ clearable: true });
 
 		ModuleBitrix24Integration.onChangeRegion();
 		ModuleBitrix24Integration.onChangeField();
