@@ -1325,8 +1325,13 @@ class Bitrix24Integration extends PbxExtensionBase
                 $pre_call_key = "tmp5_ONEXTERNALCALLBACKSTART_" . self::getPhoneIndex($PHONE_NUMBER);
                 $this->saveCache($pre_call_key, $data, 5);
 
-                Util::amiOriginate($phone_data['peer_number'], '', $PHONE_NUMBER);
-                $this->mainLogger->writeInfo("ONEXTERNALCALLSTART: originate from user {$FROM_USER_ID} <{$phone_data['peer_number']}> to $dst)");
+                $peerNumber = (string)$phone_data['peer_number'];
+                $this->originateWithReconnect(
+                    static function () use ($peerNumber, $PHONE_NUMBER) {
+                        return Util::amiOriginate($peerNumber, '', $PHONE_NUMBER);
+                    },
+                    "ONEXTERNALCALLSTART: originate from user {$FROM_USER_ID} <{$peerNumber}> to $dst"
+                );
             }else{
                 $this->mainLogger->writeInfo('User: '.$FROM_USER_ID." - ".json_encode($req_data));
             }
@@ -1345,13 +1350,67 @@ class Bitrix24Integration extends PbxExtensionBase
             }else{
                 $channel        = "Local/{$this->queueExtension}@internal-originate";
                 $variable       = "pt1c_cid={$PHONE_NUMBER},SRC_QUEUE={$this->queueUid}";
-                $am       = Util::getAstManager('off');
-                $am->Originate($channel, $PHONE_NUMBER, 'all_peers', '1', null, null, null, null, $variable, null, true);
-                $this->mainLogger->writeInfo("ONEXTERNALCALLBACKSTART: originate from queue {$data['extension']} to {$PHONE_NUMBER})");
+                $this->originateWithReconnect(
+                    static function () use ($channel, $PHONE_NUMBER, $variable) {
+                        return Util::getAstManager('off')->Originate(
+                            $channel, $PHONE_NUMBER, 'all_peers', '1', null, null, null, null, $variable, null, true
+                        );
+                    },
+                    "ONEXTERNALCALLBACKSTART: originate from queue {$this->queueExtension} to {$PHONE_NUMBER}"
+                );
             }
         }
 
         return $result;
+    }
+
+    /**
+     * Originate через общее AMI-соединение процесса с одним переподключением.
+     *
+     * Соединение `off` берётся из shared DI-сервиса и живёт столько же, сколько
+     * воркер. После рестарта Asterisk (у клиентов — ежедневно ночью) его сокет
+     * мёртв, а `AsteriskManager::sendRequest()`, через который идёт Originate,
+     * сам не переподключается и молча возвращает []. `Util::getAstManager()`
+     * отдаёт тот же мёртвый экземпляр. Итог — click-to-call не работает до
+     * рестарта воркера (его и вызывала «ручная авторизация»).
+     *
+     * `sendRequestTimeout()` ядра переподключает закрытый сокет сам
+     * (`connectDefault()`), поэтому Ping возвращает к жизни тот же shared-объект.
+     *
+     * Повтор — только если соединение действительно мёртвое (`isConnected()`
+     * false: ядро закрывает сокет при EOF/ошибке чтения). Пустой ответ бывает и
+     * при таймауте чтения на живом сокете — тогда Asterisk команду мог получить,
+     * и повтор дал бы второй звонок оператору и клиенту. На Error не повторяем
+     * по той же причине. В ядрах без `isConnected()` (до 2026.4) таймаут от
+     * мёртвого сокета не отличить — там только запись FAILED в лог.
+     *
+     * @param callable $send возвращает ответ AMI (в старых ядрах без типа)
+     * @param string            $what  описание вызова для лога
+     * @return array ответ AMI
+     */
+    private function originateWithReconnect(callable $send, string $what): array
+    {
+        $response = $send();
+        if (!is_array($response) || $response === []) {
+            $am = Util::getAstManager('off');
+            if (method_exists($am, 'isConnected') && !$am->isConnected()) {
+                $ping = $am->sendRequestTimeout('Ping');
+                $this->mainLogger->writeInfo(
+                    "$what: AMI connection lost, reconnect: " . (($ping['Response'] ?? '') === 'Success' ? 'ok' : 'failed')
+                );
+                $response = $send();
+            }
+        }
+        if (!is_array($response)) {
+            $response = [];
+        }
+        if (($response['Response'] ?? '') === 'Success') {
+            $this->mainLogger->writeInfo("$what: queued");
+        } else {
+            $this->mainLogger->writeError("$what: FAILED, AMI response: " . json_encode($response, JSON_UNESCAPED_UNICODE));
+        }
+
+        return $response;
     }
 
     /**
